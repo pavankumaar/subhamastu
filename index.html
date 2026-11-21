@@ -5,6 +5,8 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <!-- The host sends "no-referrer"; Google Sign-In needs the site origin to check its allowed list. Origin only, never paths. -->
+    <meta name="referrer" content="strict-origin-when-cross-origin" />
     <meta name="description" content="Subhamastu — a private wedding planner for tasks, payments, ceremonies and vendors." />
     <meta name="theme-color" content="#F4F0E8" />
     <meta name="mobile-web-app-capable" content="yes" />
