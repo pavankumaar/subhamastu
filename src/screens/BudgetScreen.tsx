@@ -1,27 +1,17 @@
 import { Trash2 } from 'lucide-react'
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { PaymentCard } from '../components/Cards'
+import { PaymentList, PaymentTotals } from '../components/PaymentList'
 import { DetailHeader, EmptyStateCard, FieldLabel, PageHeader } from '../components/ScreenChrome'
 import { useWedding } from '../context/useWedding'
 import { useBackLayer } from '../hooks/useBackLayer'
 import type { OpenItem } from '../navigation'
 import { EXPENSE_CATEGORIES, type ExpenseCategory, type ExpenseItem } from '../types/wedding'
-import { formatCurrencyInr, formatDate, resolvePaidAmount, todayString } from '../utils/weddingFormat'
+import { buildPaymentRows, type PaymentRow } from '../utils/paymentRows'
+import { formatDate, resolvePaidAmount, todayString } from '../utils/weddingFormat'
 
 type CategoryFilter = ExpenseCategory | 'All' | 'Vendors'
 const filters: CategoryFilter[] = ['All', ...EXPENSE_CATEGORIES, 'Vendors']
-
-interface PaymentRow {
-  key: string
-  source: 'expense' | 'vendor'
-  id: string
-  title: string
-  category: ExpenseCategory | 'Vendors'
-  dueDate?: string
-  eventId?: string
-  totalAmount: number
-  paidAmount: number
-}
 
 interface PaymentFormState {
   title: string
@@ -71,48 +61,8 @@ export function BudgetScreen({ onQuickActionVisibilityChange, initialItemId, onO
     [data.guests.events],
   )
 
-  const rows = useMemo<PaymentRow[]>(() => {
-    const expenseRows: PaymentRow[] = data.expenses.map((expense) => ({
-      key: `expense-${expense.id}`,
-      source: 'expense',
-      id: expense.id,
-      title: expense.title,
-      category: expense.category,
-      dueDate: expense.dueDate,
-      eventId: expense.eventId,
-      totalAmount: expense.totalAmount,
-      paidAmount: expense.paidAmount,
-    }))
-    const vendorRows: PaymentRow[] = data.vendors
-      .filter((vendor) => vendor.totalContract > 0)
-      .map((vendor) => ({
-        key: `vendor-${vendor.id}`,
-        source: 'vendor',
-        id: vendor.id,
-        title: vendor.name,
-        category: 'Vendors',
-        eventId: vendor.eventId,
-        totalAmount: vendor.totalContract,
-        paidAmount: vendor.paidAmount,
-      }))
-    return [...expenseRows, ...vendorRows]
-  }, [data.expenses, data.vendors])
-
-  // Unsettled first (soonest due on top), settled payments last.
-  const filteredRows = (filter === 'All' ? rows : rows.filter((row) => row.category === filter))
-    .map((row, index) => ({ row, index }))
-    .sort((left, right) => {
-      const leftSettled = left.row.paidAmount >= left.row.totalAmount
-      const rightSettled = right.row.paidAmount >= right.row.totalAmount
-      if (leftSettled !== rightSettled) return leftSettled ? 1 : -1
-      const leftDue = left.row.dueDate ?? '9999'
-      const rightDue = right.row.dueDate ?? '9999'
-      return leftDue === rightDue ? left.index - right.index : leftDue.localeCompare(rightDue)
-    })
-    .map(({ row }) => row)
-  const planned = rows.reduce((sum, row) => sum + row.totalAmount, 0)
-  const paid = rows.reduce((sum, row) => sum + Math.min(row.paidAmount, row.totalAmount), 0)
-  const outstanding = Math.max(0, planned - paid)
+  const rows = useMemo(() => buildPaymentRows(data.expenses, data.vendors), [data.expenses, data.vendors])
+  const filteredRows = filter === 'All' ? rows : rows.filter((row) => row.category === filter)
   const selectedExpense = data.expenses.find((expense) => expense.id === selectedId) ?? null
 
   useEffect(() => {
@@ -132,6 +82,15 @@ export function BudgetScreen({ onQuickActionVisibilityChange, initialItemId, onO
     setForm(formFromExpense(expense))
     setError('')
     setView('edit')
+  }
+
+  function openRow(row: PaymentRow) {
+    if (row.source === 'vendor') {
+      onOpenItem?.('vendors', row.id, { tab: 'payments' })
+      return
+    }
+    const expense = data.expenses.find((entry) => entry.id === row.id)
+    if (expense) openEdit(expense)
   }
 
   function backToList() {
@@ -326,20 +285,7 @@ export function BudgetScreen({ onQuickActionVisibilityChange, initialItemId, onO
     <section className="screen-animate space-y-3">
       <PageHeader title="Payments" rightMeta={`${rows.length} entries`} />
 
-      <div className="grid grid-cols-3 gap-2">
-        <article className="rounded-2xl border border-brass-line bg-silk p-2.5 shadow-soft">
-          <p className="text-[11px] text-muted-taupe">Planned</p>
-          <p className="truncate text-sm font-bold tabular-nums text-charcoal">{formatCurrencyInr(planned)}</p>
-        </article>
-        <article className="rounded-2xl border border-brass-line bg-silk p-2.5 shadow-soft">
-          <p className="text-[11px] text-muted-taupe">Paid</p>
-          <p className="truncate text-sm font-bold tabular-nums text-sage">{formatCurrencyInr(paid)}</p>
-        </article>
-        <article className="rounded-2xl border border-brass-line bg-silk p-2.5 shadow-soft">
-          <p className="text-[11px] text-muted-taupe">Outstanding</p>
-          <p className="truncate text-sm font-bold tabular-nums text-blush-deep">{formatCurrencyInr(outstanding)}</p>
-        </article>
-      </div>
+      <PaymentTotals rows={rows} />
 
       <div className="no-scrollbar -mx-0.5 flex items-center gap-1.5 overflow-x-auto px-0.5">
         {filters.map((category) => (
@@ -356,52 +302,26 @@ export function BudgetScreen({ onQuickActionVisibilityChange, initialItemId, onO
         ))}
       </div>
 
-      {rows.length > 0 ? (
-        <div className="flex items-center justify-between px-0.5">
-          <span className="text-xs text-muted-taupe">{filteredRows.length} showing</span>
-          <button type="button" onClick={openAdd} className="-my-2 min-h-[40px] px-1 text-xs font-semibold text-blush-deep">
-            + Add payment
-          </button>
-        </div>
-      ) : null}
-
-      {filteredRows.length > 0 ? (
-        <div className="space-y-2">
-          {filteredRows.map((row) => {
-            const eventName = row.eventId ? eventNameById.get(row.eventId) : undefined
-            const subtitle = [
-              row.source === 'vendor' ? 'Vendor contract' : row.category,
-              row.dueDate ? formatDate(row.dueDate) : '',
-              eventName ?? '',
-            ]
-              .filter(Boolean)
-              .join(' · ')
-            return (
-              <PaymentCard
-                key={row.key}
-                title={row.title}
-                subtitle={subtitle}
-                totalAmount={row.totalAmount}
-                paidAmount={row.paidAmount}
-                onOpen={() => {
-                  if (row.source === 'vendor') {
-                    onOpenItem?.('vendors', row.id, { tab: 'payments' })
-                    return
-                  }
-                  const expense = data.expenses.find((entry) => entry.id === row.id)
-                  if (expense) openEdit(expense)
-                }}
-                onMarkPaid={() => (row.source === 'vendor' ? markVendorPaid(row.id) : markExpensePaid(row.id))}
-              />
-            )
-          })}
-        </div>
-      ) : rows.length > 0 ? (
-        <p className="py-6 text-center text-xs text-muted-taupe">No payments in {filter}.</p>
-      ) : (
+      {rows.length === 0 ? (
         <EmptyStateCard
           title="Track wedding expenses"
           subtitle="Mandapam advances, silk attire, catering and vendor contracts — all in one place."
+        />
+      ) : filteredRows.length === 0 ? (
+        <p className="py-6 text-center text-xs text-muted-taupe">No payments in {filter}.</p>
+      ) : (
+        <PaymentList
+          key={filter}
+          rows={filteredRows}
+          eventNameById={eventNameById}
+          emptySearchHint={filter === 'All' ? 'payments' : `${filter} payments`}
+          headerAction={
+            <button type="button" onClick={openAdd} className="-my-2 min-h-[40px] px-1 text-xs font-semibold text-blush-deep">
+              + Add payment
+            </button>
+          }
+          onOpen={openRow}
+          onMarkPaid={(row) => (row.source === 'vendor' ? markVendorPaid(row.id) : markExpensePaid(row.id))}
         />
       )}
     </section>

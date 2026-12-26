@@ -1,6 +1,7 @@
 import { Check, Landmark, ListChecks, Pencil, Search, ShoppingBag, StickyNote, Store, Trash2, UserPlus, X } from 'lucide-react'
 import { useEffect, useMemo, useState, type FormEvent, type KeyboardEvent } from 'react'
-import { PaymentCard, SectionTitle, TodoCard, VendorCard } from '../components/Cards'
+import { PaymentList, PaymentTotals } from '../components/PaymentList'
+import { SectionTitle, TodoCard, VendorCard } from '../components/Cards'
 import { ActionMenu, DetailHeader, EmptyStateCard, FieldLabel, PageHeader, SheetModal } from '../components/ScreenChrome'
 import { useWedding } from '../context/useWedding'
 import { useBackLayer } from '../hooks/useBackLayer'
@@ -15,6 +16,7 @@ import {
   sanitizePhone,
   todayString,
 } from '../utils/weddingFormat'
+import { buildPaymentRows } from '../utils/paymentRows'
 
 type ComposerKind = 'invite' | 'todo' | 'buy' | 'payment' | 'vendor'
 
@@ -188,7 +190,8 @@ export function InviteChecklistScreen({
   }
 
   function openComposer(kind: ComposerKind) {
-    setComposer(emptyComposer(selectedEvent?.date))
+    // Payments default to today; to-dos and items to buy default to the event day.
+    setComposer(emptyComposer(kind === 'payment' ? undefined : selectedEvent?.date))
     setComposerError('')
     setComposerKind(kind)
   }
@@ -326,6 +329,8 @@ export function InviteChecklistScreen({
   const eventPayments = data.expenses.filter((expense) => expense.eventId === selectedEvent.id)
   const eventOrigin = { tab: 'invites' as const, id: selectedEvent.id }
   const eventVendors = data.vendors.filter((vendor) => vendor.eventId === selectedEvent.id)
+  // Same rows and totals as the Payments page: this event's payments plus its vendor contracts.
+  const eventPaymentRows = buildPaymentRows(eventPayments, eventVendors)
   const search = inviteSearch.trim().toLowerCase()
   const visibleInvitees = selectedEvent.invitees
     .map((invitee, index) => ({ invitee, index }))
@@ -401,6 +406,23 @@ export function InviteChecklistScreen({
 
       <div className="divide-y divide-brass-line">
       <div className="space-y-2.5 pb-4 pt-1">
+        <SectionTitle title="Payments" count={eventPaymentRows.length} />
+        {eventPaymentRows.length === 0 ? (
+          <EmptyLine />
+        ) : (
+          <>
+            <PaymentTotals rows={eventPaymentRows} />
+            <PaymentList
+              rows={eventPaymentRows}
+              showEventName={false}
+              onOpen={(row) => onOpenItem?.(row.source === 'vendor' ? 'vendors' : 'payments', row.id, eventOrigin)}
+              onMarkPaid={(row) => (row.source === 'vendor' ? markVendorPaid(row.id) : markExpensePaid(row.id))}
+            />
+          </>
+        )}
+      </div>
+
+      <div className="space-y-2.5 py-4">
         <SectionTitle title="Notes" />
         {notesDraft !== null ? (
           <div className="space-y-2 rounded-2xl border border-brass-line bg-silk p-3 shadow-soft">
@@ -513,22 +535,6 @@ export function InviteChecklistScreen({
         {eventTodos.length === 0 ? <EmptyLine /> : null}
         {eventTodos.map((todo) => (
           <TodoCard key={todo.id} todo={todo} onToggle={() => toggleTodo(todo.id)} onOpen={() => onOpenItem?.('todos', todo.id, eventOrigin)} />
-        ))}
-      </div>
-
-      <div className="space-y-2.5 py-4">
-        <SectionTitle title="Payments" count={eventPayments.length} />
-        {eventPayments.length === 0 ? <EmptyLine /> : null}
-        {eventPayments.map((expense) => (
-          <PaymentCard
-            key={expense.id}
-            title={expense.title}
-            subtitle={`${expense.category} · ${formatDate(expense.dueDate)}`}
-            totalAmount={expense.totalAmount}
-            paidAmount={expense.paidAmount}
-            onOpen={() => onOpenItem?.('payments', expense.id, eventOrigin)}
-            onMarkPaid={() => markExpensePaid(expense.id)}
-          />
         ))}
       </div>
 
