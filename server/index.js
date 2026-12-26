@@ -18,6 +18,11 @@ const openRouterEndpoint =
   process.env.OPENROUTER_ENDPOINT?.trim() || 'https://openrouter.ai/api/v1/chat/completions'
 const openRouterReferer = process.env.OPENROUTER_HTTP_REFERER?.trim() || ''
 const openRouterTitle = process.env.OPENROUTER_X_TITLE?.trim() || 'Wedding Planner AI'
+// Free models tried first, in order; the configured OPENROUTER_MODEL is used only if they all fail. Comma-separated.
+const openRouterFallbackModels = (process.env.OPENROUTER_FALLBACK_MODELS ?? 'nvidia/nemotron-3.5-lightning:free,z-ai/glm-5.3:free,google/gemma-4-31b-it:free,prime-intellect/intellect-4:free')
+  .split(',')
+  .map((model) => model.trim())
+  .filter(Boolean)
 const mongoUri =
   process.env.MONGODB_URI?.trim() ||
   process.env.MONGO_URI?.trim() ||
@@ -304,8 +309,7 @@ app.post('/api/assistant/reply', async (request, response) => {
       clientDate,
     })
 
-    const rawReply = await requestModelReply(conversation, provider)
-    const envelope = parseAssistantEnvelope(rawReply)
+    const envelope = await requestModelEnvelope(conversation, provider)
     const actionResult = applyAssistantActions(envelope.actions, currentState, { today: clientDate })
 
     if (actionResult.appliedActions.length > 0) {
@@ -615,13 +619,22 @@ function isValidPlannerState(state) {
 function buildAssistantConversation({ query, plannerState, history, contextWindow, user, clientDate }) {
   const today = clientDate || new Date().toISOString().slice(0, 10)
   const weekday = new Date(`${today}T12:00:00Z`).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' })
+  // Spelled-out dates so smaller models don't miscount weekdays ("next Friday" = the first Friday after today).
+  const upcomingDays = Array.from({ length: 14 }, (_, index) => {
+    const date = new Date(`${today}T12:00:00Z`)
+    date.setUTCDate(date.getUTCDate() + index + 1)
+    return `${date.toLocaleDateString('en-US', { weekday: 'short', timeZone: 'UTC' })} ${date.toISOString().slice(0, 10)}`
+  }).join(', ')
 
   const systemInstruction = [
-    'You are Kalyana Mitra, the wedding planning agent for a South Indian (Telugu) wedding.',
+    'You are Mitra AI, the wedding planning assistant in the Subhamastu app. Introduce yourself only as "Mitra AI, your',
+    'wedding planner" (never as a "Telugu wedding planner"). The couple\'s ceremonies may follow South Indian traditions',
+    '(Muhurtham, Pellikuthuru, Talambralu...); understand those terms naturally.',
     `You are chatting with ${user.name}. This is their own private planner.`,
     'You can do everything the couple can do in the planner app: manage events/ceremonies and their invitees,',
     'tasks, payments, vendors and overall wedding details. You also answer questions from their planner data.',
     `Today is ${weekday}, ${today}. Resolve relative dates (tomorrow, next Friday, in 2 weeks) against it.`,
+    `The next 14 days are: ${upcomingDays}. "Next <weekday>" means the first such day in this list.`,
     '',
     'OUTPUT FORMAT',
     'Return valid JSON only, no markdown: {"reply":"text for the user","actions":[{"type":"<tool>","payload":{...}}],"cards":[{"type":"vendor|payment|task|event","ref":"id or exact name"}]}',
@@ -666,6 +679,9 @@ function buildAssistantConversation({ query, plannerState, history, contextWindo
     'REPLY STYLE',
     '- Concise, warm, concrete. When you perform actions, state exactly what was done.',
     '- If no change is requested, return "actions": [].',
+    '- For totals and sums use "paymentTotals" from the planner data (all, byEvent, byCategory: count, total, paid, due).',
+    '  Pending / unpaid / due payments are exactly "paymentTotals.unpaid" (it can list them; show them as payment cards).',
+    '  Never add up amounts yourself, and never reuse numbers from earlier messages: the data may have changed since.',
     '',
     `Planner data JSON: ${JSON.stringify(buildPlannerSnapshot(plannerState))}`,
   ].join('\n')
@@ -687,6 +703,11 @@ function buildAssistantConversation({ query, plannerState, history, contextWindo
   }
   while (turns.length > 0 && turns[0].role !== 'user') {
     turns.shift()
+  }
+  // Models tend to copy an earlier answer to a repeated question; remind them the data may have changed.
+  const latest = turns[turns.length - 1]
+  if (latest?.role === 'user') {
+    latest.text = `${latest.text}\n\n(Answer from the CURRENT planner data in the system message; earlier replies may be outdated.)`
   }
 
   return { systemInstruction, turns }
@@ -925,6 +946,42 @@ function resolveAiProvider() {
   return aiProvider
 }
 
+// Models that recently failed are skipped for a while so every message doesn't pay for the same failure.
+const openRouterCooldownUntil = new Map()
+
+function openRouterCooldownMs(error) {
+  const status = error?.status
+  if (status === 402 || status === 404) return 30 * 60 * 1000 // out of credits, or model removed
+  if (status === 429) return 2 * 60 * 1000 // rate limited
+  return 0
+}
+
+async function requestOpenRouterEnvelope(conversation) {
+  // Free models first; the configured model (which may need credits) is the last resort.
+  const models = [...new Set([...openRouterFallbackModels, openRouterModel])]
+  const now = Date.now()
+  const ready = models.filter((model) => (openRouterCooldownUntil.get(model) ?? 0) <= now)
+  let lastError
+  for (const model of ready.length > 0 ? ready : models) {
+    try {
+      return parseAssistantEnvelope(await requestOpenRouterReply(conversation, model))
+    } catch (error) {
+      lastError = error
+      if (error?.status === 401) throw error // bad API key: every model would fail the same way
+      const cooldown = openRouterCooldownMs(error)
+      if (cooldown) openRouterCooldownUntil.set(model, Date.now() + cooldown)
+      console.warn(`[openrouter] ${model} failed (${error instanceof Error ? error.message.slice(0, 160) : 'error'}); trying next model.`)
+    }
+  }
+  console.error('[openrouter] all models failed:', lastError instanceof Error ? lastError.message : lastError)
+  throw new Error("Mitra AI is busy right now (the free AI service is overloaded). Please tap Retry in a minute.")
+}
+
+async function requestModelEnvelope(conversation, provider) {
+  if (provider === 'openrouter') return requestOpenRouterEnvelope(conversation)
+  return parseAssistantEnvelope(await requestModelReply(conversation, provider))
+}
+
 async function requestModelReply(conversation, provider) {
   const maxAttempts = assistantProviderMaxRetries + 1
   let attempt = 0
@@ -1022,9 +1079,9 @@ async function requestGeminiReply({ systemInstruction, turns }) {
   }
 }
 
-async function requestOpenRouterReply({ systemInstruction, turns }) {
+async function requestOpenRouterReply({ systemInstruction, turns }, model = openRouterModel) {
   const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), 120000)
+  const timeout = setTimeout(() => controller.abort(), 75000)
 
   const headers = {
     Authorization: `Bearer ${openRouterApiKey}`,
@@ -1044,25 +1101,28 @@ async function requestOpenRouterReply({ systemInstruction, turns }) {
       method: 'POST',
       headers,
       body: JSON.stringify({
-        model: openRouterModel,
+        model,
         messages: [
           { role: 'system', content: systemInstruction },
           ...turns.map((turn) => ({ role: turn.role, content: turn.text })),
         ],
         temperature: 0.2,
-        max_tokens: 1200,
+        // Free models are often "thinking" models: cap the thinking so it can't use up the whole answer budget.
+        ...(model.endsWith(':free') ? { max_tokens: 3000, reasoning: { max_tokens: 1000, exclude: true } } : { max_tokens: 1200 }),
         response_format: { type: 'json_object' },
       }),
       signal: controller.signal,
     })
 
-    const body = await openRouterResponse.json()
+    const body = await openRouterResponse.json().catch(() => ({}))
     if (!openRouterResponse.ok) {
       const detail =
         body?.error?.message ||
         body?.error ||
         `OpenRouter request failed with status ${openRouterResponse.status}.`
-      throw new Error(`[openrouter] ${detail}`)
+      const failure = new Error(`[openrouter] ${detail}`)
+      failure.status = openRouterResponse.status
+      throw failure
     }
 
     const firstChoice = body?.choices?.[0]
@@ -1104,7 +1164,7 @@ async function requestOpenRouterReply({ systemInstruction, turns }) {
       ? JSON.stringify(firstChoice.message).slice(0, 300)
       : 'none'
     throw new Error(
-      `OpenRouter returned an empty response (model=${openRouterModel}, finish_reason=${finishReason}, message=${messageShape}).`,
+      `OpenRouter returned an empty response (model=${model}, finish_reason=${finishReason}, message=${messageShape}).`,
     )
   } finally {
     clearTimeout(timeout)

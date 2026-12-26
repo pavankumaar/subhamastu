@@ -243,7 +243,7 @@ const tools = {
     },
   },
   setInviteeConfirmed: {
-    params: '{"event":"id or name","invitee":"id or name","confirmed":boolean}',
+    params: '{"event":"id or name","invitee":"guest name","confirmed":boolean}',
     description: 'Mark an invitee as confirmed (attending) or not confirmed.',
     run(state, payload) {
       const event = findByRef(events(state), payload.event ?? payload.eventId, 'name', 'event')
@@ -254,7 +254,7 @@ const tools = {
     },
   },
   removeInvitee: {
-    params: '{"event":"id or name","invitee":"id or name"}',
+    params: '{"event":"id or name","invitee":"guest name"}',
     description: 'Remove a guest from an event.',
     run(state, payload) {
       const event = findByRef(events(state), payload.event ?? payload.eventId, 'name', 'event')
@@ -535,19 +535,47 @@ export function resolveCards(cards, state) {
   return resolved
 }
 
+// Exact sums computed here, because models add up long lists of amounts unreliably.
+function paymentTotals(expenses, eventName) {
+  const bucket = () => ({ count: 0, total: 0, paid: 0, due: 0 })
+  const add = (target, expense) => {
+    const paid = Math.min(expense.paidAmount, expense.totalAmount)
+    target.count += 1
+    target.total += expense.totalAmount
+    target.paid += paid
+    target.due += Math.max(0, expense.totalAmount - paid)
+  }
+  const all = bucket()
+  const byEvent = {}
+  const byCategory = {}
+  const unpaid = []
+  for (const expense of expenses) {
+    add(all, expense)
+    const event = eventName(expense.eventId) ?? 'No event'
+    add((byEvent[event] ??= bucket()), expense)
+    add((byCategory[expense.category] ??= bucket()), expense)
+    const due = expense.totalAmount - Math.min(expense.paidAmount, expense.totalAmount)
+    if (due > 0) unpaid.push({ id: expense.id, title: expense.title, due, dueDate: expense.dueDate, event: eventName(expense.eventId) })
+  }
+  return { all, byEvent, byCategory, unpaid }
+}
+
 // Compact view of planner data for the model: fewer tokens, ids included for precise references.
 export function buildPlannerSnapshot(state) {
   const eventName = new Map((state?.guests?.events ?? []).map((event) => [event.id, event.name]))
   const linked = (eventId) => (eventId && eventName.has(eventId) ? eventName.get(eventId) : undefined)
   return {
     wedding: state?.event ?? {},
+    paymentTotals: paymentTotals(state?.expenses ?? [], linked),
     events: (state?.guests?.events ?? []).map((event) => ({
       id: event.id,
       name: event.name,
       date: event.date,
       details: event.details || undefined,
       notes: event.notes || undefined,
-      invitees: event.invitees.map((invitee) => ({ id: invitee.id, name: invitee.name, confirmed: invitee.completed })),
+      // Names only (no ids): guest lists are the biggest part of the prompt, and invitee tools accept names.
+      confirmedGuests: event.invitees.filter((invitee) => invitee.completed).map((invitee) => invitee.name),
+      pendingGuests: event.invitees.filter((invitee) => !invitee.completed).map((invitee) => invitee.name),
     })),
     tasks: (state?.todos ?? []).map((todo) => ({
       id: todo.id,
